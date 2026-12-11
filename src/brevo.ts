@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 export interface BrevoEvent { date: string; from: string; subject: string; messageId: string }
 
 export interface BrevoDeliveryEvent extends BrevoEvent { event: string; email?: string; reason?: string }
@@ -12,19 +14,43 @@ export class BrevoError extends Error {
 }
 
 const PAGE = 500;
-const MAX_PAGES = 200;   // 100k events/day; guards against an API that ignores offset
+const MAX_PAGES = 200;   // 100k events per query; guards against an API that ignores offset
+const EVENTS_ROUTE = '/smtp/statistics/events';
+/** Brevo allows 5 requests per minute (and 2 per second) on the events endpoint on the free plan. */
+const EVENTS_MIN_INTERVAL_MS = 13_000;
 
 export class BrevoClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly eventsMinIntervalMs: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<unknown>;
+  private lastEventsRequest = -Infinity;
 
-  constructor(opts: { apiKey: string; baseUrl?: string; fetch?: typeof fetch; timeoutMs?: number }) {
+  constructor(opts: {
+    apiKey: string; baseUrl?: string; fetch?: typeof fetch; timeoutMs?: number;
+    /** Minimum gap between two requests to the events endpoint. */
+    eventsMinIntervalMs?: number;
+    /** Cancels a pending rate-limit wait (shutdown). */
+    signal?: AbortSignal;
+    now?: () => number; sleep?: (ms: number) => Promise<unknown>;
+  }) {
     this.apiKey = opts.apiKey;
     this.baseUrl = opts.baseUrl ?? 'https://api.brevo.com/v3';
     this.fetchFn = opts.fetch ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 20_000;
+    this.eventsMinIntervalMs = opts.eventsMinIntervalMs ?? EVENTS_MIN_INTERVAL_MS;
+    this.now = opts.now ?? (() => performance.now());
+    this.sleep = opts.sleep ?? ((ms) => delay(ms, undefined, { signal: opts.signal }));
+  }
+
+  /** Waits until the events endpoint may be called again. Calls are sequential, so no queue is needed. */
+  private async throttleEvents(): Promise<void> {
+    const wait = this.lastEventsRequest + this.eventsMinIntervalMs - this.now();
+    if (wait > 0) await this.sleep(wait);
+    this.lastEventsRequest = this.now();
   }
 
   private async get(path: string): Promise<any> {
@@ -71,12 +97,16 @@ export class BrevoClient {
     return this.listEvents(day, 'requests');
   }
 
-  /** All events of one type for one day (account timezone day), 500 per page, deduplicated by message id + date. */
-  async listEvents(day: string, event: string): Promise<BrevoDeliveryEvent[]> {
+  /**
+   * All events of one type from `day` to `endDay` inclusive (account timezone days), 500 per page,
+   * deduplicated by message id + date. Rate limited, so a call can take a while.
+   */
+  async listEvents(day: string, event: string, endDay = day): Promise<BrevoDeliveryEvent[]> {
     const seen = new Set<string>();
     const all: BrevoDeliveryEvent[] = [];
     for (let pageNo = 0; pageNo < MAX_PAGES; pageNo++) {
-      const d = await this.get(`/smtp/statistics/events?startDate=${day}&endDate=${day}&event=${encodeURIComponent(event)}&limit=${PAGE}&offset=${pageNo * PAGE}`);
+      await this.throttleEvents();
+      const d = await this.get(`${EVENTS_ROUTE}?startDate=${day}&endDate=${endDay}&event=${encodeURIComponent(event)}&limit=${PAGE}&offset=${pageNo * PAGE}`);
       const page: any[] = Array.isArray(d.events) ? d.events : [];
       for (const e of page) {
         const key = `${e.messageId}|${e.date}|${e.email ?? ''}`;

@@ -49,10 +49,13 @@ first run is a **baseline**: events that already exist are marked as seen and no
 It is **required with `--once`**, otherwise every run would be a fresh baseline. A corrupt state file is
 moved to `*.corrupt` and logged as a warning.
 
-After more than one full day without a successful events poll, only the last polled day and today are read; failures of the days in between are not exported.
+After an outage, the next successful poll reads every day since the last one (up to 30 days back; older
+failures are not exported and a warning is logged).
 
-Events are polled every `events.intervalSeconds` (default 900) in loop mode, one API call per type per
-day. With `--once` every run polls them, so a 5-minute cron costs about 7 extra calls per run.
+Events are polled every `events.intervalSeconds` (default 900) in loop mode, one API call per type.
+Brevo allows only 5 calls per minute (2 per second) to its events endpoint on the free plan, so the
+exporter spaces them 13 seconds apart: a poll of all 7 types takes about 80 seconds. With `--once`
+every run polls them, so each run takes that long.
 
 ## Resource attributes
 
@@ -94,7 +97,7 @@ the per-app sum exceeds `sent_today`.
 - `sent_today + remaining` can differ from `daily_limit` by a few mails. Brevo's quota counter and its
   reporting window are not identical (we observed gaps of 1 to 12). Alert on ratios, not equality.
 - "Today" is the account's timezone day (from Brevo, or the `timezone` setting), capped at Brevo's UTC date (see below).
-- Events are listed per day, 500 per page (deduplicated by message id, capped at 200 pages). The free tier
+- Events are listed 500 per page (deduplicated by message id, capped at 200 pages). The free tier
   (300/day) fits in one page; for high-volume accounts prefer `tag` rules, which need no event listing.
 - If an account keeps failing, its quota gauges are dropped after 3 intervals (never shown as current
   across midnight); `brevo.exporter.last_success_timestamp` stays so the staleness alert can fire.

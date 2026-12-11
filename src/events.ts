@@ -39,10 +39,10 @@ export function severityFor(event: string): 'error' | 'warn' {
 }
 
 /** Events with an unparseable date are skipped rather than failing the whole poll. */
-export async function collectFailures(client: BrevoClient, day: string, types: readonly string[]): Promise<FailureEvent[]> {
+export async function collectFailures(client: BrevoClient, day: string, types: readonly string[], endDay = day): Promise<FailureEvent[]> {
   const out: FailureEvent[] = [];
   for (const t of types) {
-    for (const e of await client.listEvents(day, t)) {
+    for (const e of await client.listEvents(day, t, endDay)) {
       const f = toFailureEvent(e, t);
       if (!Number.isNaN(f.at.getTime())) out.push(f);
     }

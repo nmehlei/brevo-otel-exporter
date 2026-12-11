@@ -99,16 +99,43 @@ describe('pollEvents', () => {
     await pollEvents(cfg(), h.deps, newEventsState());
     expect(h.errors).toEqual(['main:events_http_429']);
   });
-  it('also reads the previous day once when the local day rolls over', async () => {
+  it('reads from the previous day once when the local day rolls over', async () => {
     const asked: string[] = [];
     const h = harness({}, { t: Date.parse('2026-11-02T22:30:00Z') });
-    (h.deps.clientFor('' as never) as unknown as { listEvents: unknown }).listEvents = async (d: string) => { asked.push(d); return []; };
+    (h.deps.clientFor('' as never) as unknown as { listEvents: unknown }).listEvents = async (from: string, _t: string, to: string) => { asked.push(`${from}..${to}`); return []; };
     const state = newEventsState();
     await pollEvents(cfg(), h.deps, state);
     h.clock.t = Date.parse('2026-11-03T00:30:00Z');            // 01:30 next day in Berlin, also the 3rd in UTC
     await pollEvents(cfg(), h.deps, state);
-    // poll 1: today only (2 types); poll 2: previous day, then the new day (2 types each)
-    expect(asked).toEqual(['2026-11-02', '2026-11-02', '2026-11-02', '2026-11-02', '2026-11-03', '2026-11-03']);
+    // one request per type and poll, however many days the range covers
+    expect(asked).toEqual(['2026-11-02..2026-11-02', '2026-11-02..2026-11-02', '2026-11-02..2026-11-03', '2026-11-02..2026-11-03']);
+  });
+  it('backfills every missed day after an outage, counting only today in the metric', async () => {
+    const events: Record<string, BrevoDeliveryEvent[]> = {};
+    const h = harness(events); const state = newEventsState();
+    await pollEvents(cfg(), h.deps, state);                    // 2026-11-02, baseline
+    events.error = [
+      ev('missed', 'error', { date: '2026-11-03T10:00:00.000+01:00' }),
+      ev('today', 'error', { date: '2026-11-05T10:00:00.000+01:00' }),
+    ];
+    h.clock.t = Date.parse('2026-11-05T12:00:00Z');
+    await pollEvents(cfg(), h.deps, state);
+    expect(h.emitted.map((e) => e.attrs['brevo.message_id'])).toEqual(['missed', 'today']);
+    expect(h.failures[1]!.get('error')).toBe(1);
+    h.clock.t += 901_000;
+    events.error = [ev('today', 'error', { date: '2026-11-05T10:00:00.000+01:00' })];
+    await pollEvents(cfg(), h.deps, state);
+    expect(h.emitted).toHaveLength(2);                         // nothing re-emitted
+  });
+  it('limits the backfill to 30 days and says so', async () => {
+    const asked: string[] = [];
+    const h = harness({}); const state = newEventsState();
+    await pollEvents(cfg(), h.deps, state);                    // 2026-11-02
+    (h.deps.clientFor('' as never) as unknown as { listEvents: unknown }).listEvents = async (from: string) => { asked.push(from); return []; };
+    h.clock.t = Date.parse('2027-01-15T12:00:00Z');
+    await pollEvents(cfg(), h.deps, state);
+    expect(new Set(asked)).toEqual(new Set(['2026-12-16']));
+    expect(h.logsOut).toContainEqual(expect.objectContaining({ level: 'warn', msg: 'event backfill truncated', from: '2026-12-16', lastPolledDay: '2026-11-02' }));
   });
   it('never asks Brevo for a day that is still in the future in UTC (00:14 Berlin)', async () => {
     const asked: string[] = [];
@@ -136,12 +163,12 @@ describe('pollEvents', () => {
   it('reads the previous day after a restart (--once) using the persisted last day', async () => {
     const asked: string[] = [];
     const h = harness({}, { t: Date.parse('2026-11-02T20:00:00Z') });
-    (h.deps.clientFor('' as never) as unknown as { listEvents: unknown }).listEvents = async (d: string) => { asked.push(d); return []; };
+    (h.deps.clientFor('' as never) as unknown as { listEvents: unknown }).listEvents = async (from: string, _t: string, to: string) => { asked.push(`${from}..${to}`); return []; };
     await pollEvents(cfg(), h.deps, newEventsState());           // process 1
     asked.length = 0;
     h.clock.t = Date.parse('2026-11-03T08:00:00Z');
     await pollEvents(cfg(), h.deps, newEventsState());           // process 2: fresh in-memory state, same tracker/state file
-    expect(new Set(asked)).toEqual(new Set(['2026-11-02', '2026-11-03']));
+    expect(new Set(asked)).toEqual(new Set(['2026-11-02..2026-11-03']));
   });
   it('returns the number of accounts whose events poll failed (drives the --once exit code)', async () => {
     const h = harness({});
