@@ -4,7 +4,7 @@ import { accessSync, constants } from 'node:fs';
 import { dirname } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { BrevoClient, BrevoError } from './brevo.js';
+import { BrevoClient, BrevoError, isShutdown } from './brevo.js';
 import { loadConfig, type AccountConfig, type Config } from './config.js';
 import { takeSnapshot, queryDay } from './snapshot.js';
 import { classifyEvent } from './attribution.js';
@@ -27,6 +27,15 @@ export const newEventsState = (): EventsState => ({ lastRun: new Map() });
 
 class LogExportError extends Error {}
 
+/** How far back missed days are read after an outage. */
+const MAX_BACKFILL_DAYS = 30;
+/** Backends may silently drop old records (OpenObserve: older than 5 hours by default). */
+const MAX_RECORD_AGE_MS = 4 * 3_600_000;
+/** Flush after this many records, well below the log queue size, so a backfill cannot overflow it. */
+const FLUSH_EVERY = 2000;
+
+const daysBefore = (day: string, n: number): string => new Date(Date.parse(day) - n * 86_400_000).toISOString().slice(0, 10);
+
 /**
  * Exports Brevo delivery failures as log records and today's failure counts as a metric.
  * Delivery is at-least-once: events are only marked as exported (and the state file written) after the
@@ -45,42 +54,50 @@ export async function pollEvents(cfg: Config, deps: Deps, state: EventsState): P
       const tz = a.timezone ?? (await client.getAccount()).timezone;
       const today = queryDay(deps.now(), tz);
       const prev = tracker.lastDay;
-      const days = prev && prev !== today ? [prev, today] : [today];
+      // Read everything since the last successful poll in one date range, so an outage costs no extra requests.
+      let from = prev && prev < today ? prev : today;
+      const earliest = daysBefore(today, MAX_BACKFILL_DAYS);
+      if (from < earliest) {
+        from = earliest;
+        deps.log({ level: 'warn', msg: 'event backfill truncated', account: a.name, from, lastPolledDay: prev });
+      }
 
-      // Fetch everything first, so a failure half-way cannot leave some days emitted and others not.
-      const fetched: { day: string; events: Awaited<ReturnType<typeof collectFailures>> }[] = [];
-      for (const day of days) fetched.push({ day, events: await collectFailures(client, day, cfg.events.types) });
+      // Fetch everything first, so a failure half-way cannot leave some events emitted and others not.
+      const events = await collectFailures(client, from, cfg.events.types, today);
 
       const failuresBefore = deps.logs.exportFailures();
       const counts = new Map<string, number>(cfg.events.types.map((t) => [t, 0]));
+      const isToday = (e: { day: string }) => from === today || e.day >= today;
       let emitted = 0;
-      for (const { day, events } of fetched) {
-        for (const e of tracker.fresh(events, day)) {
+      // The tracker remembers which day an event belongs to, so it can forget the older ones.
+      for (const day of from === today ? [today] : [from, today]) {
+        for (const e of tracker.fresh(events.filter((x) => isToday(x) === (day === today)), day)) {
           const app = classifyEvent({ date: '', from: e.sender, subject: e.subject, messageId: e.messageId }, a.rules) ?? 'unattributed';
           deps.logs.emit(severityFor(e.event), `Brevo delivery problem: ${e.event}`, {
             'brevo.account': a.name, 'brevo.event': e.event, 'brevo.message_id': e.messageId,
-            'brevo.sender': e.sender, 'brevo.reason': e.reason, app,
+            'brevo.sender': e.sender, 'brevo.reason': e.reason, 'brevo.event_time': e.at.toISOString(), app,
             ...(cfg.events.includeRecipientDomain && e.recipientDomain ? { 'recipient.domain': e.recipientDomain } : {}),
             ...(cfg.events.includeSubject ? { 'email.subject': e.subject } : {}),
-          }, e.at);
-          emitted++;
+          }, nowMs - e.at.getTime() > MAX_RECORD_AGE_MS ? new Date(nowMs) : e.at);
+          if (++emitted % FLUSH_EVERY === 0) await deps.logs.flush();
         }
-        if (day === today) for (const e of events) counts.set(e.event, (counts.get(e.event) ?? 0) + 1);
       }
+      for (const e of events) if (isToday(e)) counts.set(e.event, (counts.get(e.event) ?? 0) + 1);
       if (emitted > 0) {
         await deps.logs.flush();
         if (deps.logs.exportFailures() > failuresBefore) throw new LogExportError('OTLP log export failed');
       }
       tracker.commit();
       tracker.lastDay = today;
-      tracker.prune(days);
+      tracker.prune([from, today]);
       tracker.save();
       deps.telemetry.recordFailures(a.name, counts, deps.now());
       state.lastRun.set(a.name, nowMs);
       deps.log({ level: 'info', msg: 'events polled', account: a.name, newFailures: emitted });
     } catch (e) {
-      failed++;
       tracker.rollback();
+      if (isShutdown(e)) break;
+      failed++;
       const reason = e instanceof BrevoError ? e.reason : e instanceof LogExportError ? 'log_export' : 'unexpected';
       deps.telemetry.recordError(a.name, `events_${reason}`);
       const detail = e instanceof BrevoError || e instanceof LogExportError || (e as Error).message?.startsWith('cannot write state file')
@@ -101,6 +118,7 @@ export async function pollOnce(cfg: Config, deps: Deps): Promise<{ ok: number; f
       deps.log({ level: 'info', msg: 'poll ok', account: a.name, sentToday: snap.sentToday, remaining: snap.remaining });
       ok++;
     } catch (e) {
+      if (isShutdown(e)) break;
       const reason = e instanceof BrevoError ? e.reason : 'unexpected';
       deps.telemetry.recordError(a.name, reason);
       deps.log({ level: 'error', msg: 'poll failed', account: a.name, reason, error: e instanceof BrevoError ? e.message : (e as Error).name });
@@ -155,8 +173,9 @@ async function cli(): Promise<void> {
     if (t.loadWarning) log({ level: 'warn', msg: 'event state problem', account: a.name, detail: t.loadWarning });
     return t;
   };
+  const ac = new AbortController();
   const deps: Deps = {
-    clientFor: (a) => clients.get(a.name) ?? clients.set(a.name, new BrevoClient({ apiKey: a.apiKey })).get(a.name)!,
+    clientFor: (a) => clients.get(a.name) ?? clients.set(a.name, new BrevoClient({ apiKey: a.apiKey, signal: ac.signal })).get(a.name)!,
     telemetry, now: () => new Date(), log,
     logs: cfg.events.enabled ? logs : undefined,
     trackerFor: (a) => trackers.get(a.name) ?? trackers.set(a.name, newTracker(a)).get(a.name)!,
@@ -171,7 +190,6 @@ async function cli(): Promise<void> {
     process.exit(r.ok === 0 || eventFailures > 0 || telemetry.exportFailures() + logs.exportFailures() > 0 ? 1 : 0);
   }
 
-  const ac = new AbortController();
   process.on('SIGTERM', () => ac.abort()); process.on('SIGINT', () => ac.abort());
   log({ level: 'info', msg: 'started', accounts: cfg.accounts.length, intervalSeconds: cfg.intervalSeconds });
   await runLoop(cycle, cfg.intervalSeconds, ac.signal);

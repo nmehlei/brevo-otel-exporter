@@ -3,7 +3,10 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { BrevoClient, BrevoDeliveryEvent } from './brevo.js';
 
 export interface FailureEvent {
-  event: string; at: Date; messageId: string; sender: string; subject: string; reason: string; recipientDomain: string;
+  event: string; at: Date;
+  /** The day Brevo files the event under (its account timezone, as written in the event date). */
+  day: string;
+  messageId: string; sender: string; subject: string; reason: string; recipientDomain: string;
   /** Short hash of the recipient address: tells two recipients of one message apart. Never exported. */
   fingerprint: string;
 }
@@ -25,6 +28,7 @@ export function toFailureEvent(e: BrevoDeliveryEvent, queriedType?: string): Fai
   return {
     event: queriedType ?? e.event,
     at: new Date(e.date),
+    day: String(e.date).slice(0, 10),
     messageId: e.messageId,
     sender: e.from ?? '',
     subject: redact(e.subject ?? ''),
@@ -39,10 +43,10 @@ export function severityFor(event: string): 'error' | 'warn' {
 }
 
 /** Events with an unparseable date are skipped rather than failing the whole poll. */
-export async function collectFailures(client: BrevoClient, day: string, types: readonly string[]): Promise<FailureEvent[]> {
+export async function collectFailures(client: BrevoClient, day: string, types: readonly string[], endDay = day): Promise<FailureEvent[]> {
   const out: FailureEvent[] = [];
   for (const t of types) {
-    for (const e of await client.listEvents(day, t)) {
+    for (const e of await client.listEvents(day, t, endDay)) {
       const f = toFailureEvent(e, t);
       if (!Number.isNaN(f.at.getTime())) out.push(f);
     }

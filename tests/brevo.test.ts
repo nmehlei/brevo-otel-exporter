@@ -12,7 +12,7 @@ function client(handler: (url: string) => Response | Promise<Response>) {
     expect((init?.headers as Record<string, string>)['api-key']).toBe(KEY);
     return handler(String(input));
   }) as typeof fetch;
-  return { c: new BrevoClient({ apiKey: KEY, fetch: fetchFn, timeoutMs: 500 }), urls };
+  return { c: new BrevoClient({ apiKey: KEY, fetch: fetchFn, timeoutMs: 500, eventsMinIntervalMs: 0 }), urls };
 }
 const json = (s: string, status = 200) => new Response(s, { status });
 
