@@ -181,4 +181,51 @@ describe('pollEvents', () => {
     await pollEvents(cfg(), h.deps, newEventsState());
     expect(h.failures[0]!.get('error')).toBe(1);
   });
+  it('sends an old failure with the current time, so backends that reject old records keep it', async () => {
+    const times: (Date | undefined)[] = [];
+    const events: Record<string, BrevoDeliveryEvent[]> = {};
+    const h = harness(events); const state = newEventsState();
+    h.deps.logs!.emit = ((_l: string, _b: string, attrs: Record<string, unknown>, at?: Date) => { times.push(at); h.emitted.push({ level: _l, body: _b, attrs }); }) as LogSink['emit'];
+    await pollEvents(cfg(), h.deps, state);
+    h.clock.t = Date.parse('2026-11-05T12:00:00Z');
+    events.error = [
+      ev('old', 'error', { date: '2026-11-03T10:00:00.000+01:00' }),
+      ev('recent', 'error', { date: '2026-11-05T12:30:00.000+01:00' }),
+    ];
+    await pollEvents(cfg(), h.deps, state);
+    expect(times.map((t) => t!.toISOString())).toEqual(['2026-11-05T12:00:00.000Z', '2026-11-05T11:30:00.000Z']);
+    expect(h.emitted.map((e) => e.attrs['brevo.event_time'])).toEqual(['2026-11-03T09:00:00.000Z', '2026-11-05T11:30:00.000Z']);
+  });
+  it('flushes in chunks so a large backfill cannot overflow the log queue', async () => {
+    const events: Record<string, BrevoDeliveryEvent[]> = {};
+    const h = harness(events); const state = newEventsState();
+    await pollEvents(cfg(), h.deps, state);
+    events.error = Array.from({ length: 4500 }, (_, i) => ev(`m${i}`));
+    let queued = 0; let largest = 0;
+    h.deps.logs!.emit = (() => { largest = Math.max(largest, ++queued); }) as LogSink['emit'];
+    h.deps.logs!.flush = async () => { queued = 0; };
+    h.clock.t += 901_000;
+    await pollEvents(cfg(), h.deps, state);
+    expect(largest).toBe(2000);
+    expect(queued).toBe(0);
+  });
+  it('does not re-emit when the configured timezone differs from the Brevo account timezone', async () => {
+    const events: Record<string, BrevoDeliveryEvent[]> = {};
+    const h = harness(events, { t: Date.parse('2026-11-02T12:00:00Z') }); const state = newEventsState();
+    const c = cfg(); c.accounts[0]!.timezone = 'UTC';
+    await pollEvents(c, h.deps, state);
+    events.error = [ev('night', 'error', { date: '2026-11-03T00:30:00.000+01:00' })];   // still the 2nd in UTC
+    for (const t of ['2026-11-03T00:10:00Z', '2026-11-03T00:30:00Z', '2026-11-03T00:50:00Z']) {
+      h.clock.t = Date.parse(t);
+      await pollEvents(c, h.deps, state);
+    }
+    expect(h.emitted).toHaveLength(1);
+  });
+  it('treats a shutdown during the rate-limit wait as no error', async () => {
+    const h = harness({});
+    (h.deps.clientFor('' as never) as unknown as { listEvents: unknown }).listEvents = async () => { throw new DOMException('aborted', 'AbortError'); };
+    expect(await pollEvents(cfg(), h.deps, newEventsState())).toBe(0);
+    expect(h.errors).toEqual([]);
+    expect(h.logsOut).toEqual([]);
+  });
 });

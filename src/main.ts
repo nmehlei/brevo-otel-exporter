@@ -4,9 +4,9 @@ import { accessSync, constants } from 'node:fs';
 import { dirname } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { BrevoClient, BrevoError } from './brevo.js';
+import { BrevoClient, BrevoError, isShutdown } from './brevo.js';
 import { loadConfig, type AccountConfig, type Config } from './config.js';
-import { takeSnapshot, queryDay, localDay } from './snapshot.js';
+import { takeSnapshot, queryDay } from './snapshot.js';
 import { classifyEvent } from './attribution.js';
 import { collectFailures, EventTracker, severityFor } from './events.js';
 import { createLogSink, nullSink, type LogSink } from './logs.js';
@@ -29,6 +29,10 @@ class LogExportError extends Error {}
 
 /** How far back missed days are read after an outage. */
 const MAX_BACKFILL_DAYS = 30;
+/** Backends may silently drop old records (OpenObserve: older than 5 hours by default). */
+const MAX_RECORD_AGE_MS = 4 * 3_600_000;
+/** Flush after this many records, well below the log queue size, so a backfill cannot overflow it. */
+const FLUSH_EVERY = 2000;
 
 const daysBefore = (day: string, n: number): string => new Date(Date.parse(day) - n * 86_400_000).toISOString().slice(0, 10);
 
@@ -63,22 +67,22 @@ export async function pollEvents(cfg: Config, deps: Deps, state: EventsState): P
 
       const failuresBefore = deps.logs.exportFailures();
       const counts = new Map<string, number>(cfg.events.types.map((t) => [t, 0]));
-      const isToday = (at: Date) => from === today || localDay(at, tz) >= today;
+      const isToday = (e: { day: string }) => from === today || e.day >= today;
       let emitted = 0;
       // The tracker remembers which day an event belongs to, so it can forget the older ones.
       for (const day of from === today ? [today] : [from, today]) {
-        for (const e of tracker.fresh(events.filter((x) => isToday(x.at) === (day === today)), day)) {
+        for (const e of tracker.fresh(events.filter((x) => isToday(x) === (day === today)), day)) {
           const app = classifyEvent({ date: '', from: e.sender, subject: e.subject, messageId: e.messageId }, a.rules) ?? 'unattributed';
           deps.logs.emit(severityFor(e.event), `Brevo delivery problem: ${e.event}`, {
             'brevo.account': a.name, 'brevo.event': e.event, 'brevo.message_id': e.messageId,
-            'brevo.sender': e.sender, 'brevo.reason': e.reason, app,
+            'brevo.sender': e.sender, 'brevo.reason': e.reason, 'brevo.event_time': e.at.toISOString(), app,
             ...(cfg.events.includeRecipientDomain && e.recipientDomain ? { 'recipient.domain': e.recipientDomain } : {}),
             ...(cfg.events.includeSubject ? { 'email.subject': e.subject } : {}),
-          }, e.at);
-          emitted++;
+          }, nowMs - e.at.getTime() > MAX_RECORD_AGE_MS ? new Date(nowMs) : e.at);
+          if (++emitted % FLUSH_EVERY === 0) await deps.logs.flush();
         }
       }
-      for (const e of events) if (isToday(e.at)) counts.set(e.event, (counts.get(e.event) ?? 0) + 1);
+      for (const e of events) if (isToday(e)) counts.set(e.event, (counts.get(e.event) ?? 0) + 1);
       if (emitted > 0) {
         await deps.logs.flush();
         if (deps.logs.exportFailures() > failuresBefore) throw new LogExportError('OTLP log export failed');
@@ -91,8 +95,9 @@ export async function pollEvents(cfg: Config, deps: Deps, state: EventsState): P
       state.lastRun.set(a.name, nowMs);
       deps.log({ level: 'info', msg: 'events polled', account: a.name, newFailures: emitted });
     } catch (e) {
-      failed++;
       tracker.rollback();
+      if (isShutdown(e)) break;
+      failed++;
       const reason = e instanceof BrevoError ? e.reason : e instanceof LogExportError ? 'log_export' : 'unexpected';
       deps.telemetry.recordError(a.name, `events_${reason}`);
       const detail = e instanceof BrevoError || e instanceof LogExportError || (e as Error).message?.startsWith('cannot write state file')
@@ -113,6 +118,7 @@ export async function pollOnce(cfg: Config, deps: Deps): Promise<{ ok: number; f
       deps.log({ level: 'info', msg: 'poll ok', account: a.name, sentToday: snap.sentToday, remaining: snap.remaining });
       ok++;
     } catch (e) {
+      if (isShutdown(e)) break;
       const reason = e instanceof BrevoError ? e.reason : 'unexpected';
       deps.telemetry.recordError(a.name, reason);
       deps.log({ level: 'error', msg: 'poll failed', account: a.name, reason, error: e instanceof BrevoError ? e.message : (e as Error).name });

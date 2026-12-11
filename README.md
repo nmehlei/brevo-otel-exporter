@@ -29,7 +29,9 @@ Every `intervalSeconds` (default 300) the exporter polls each configured account
 Logs are opt-in.
 
 - **Delivery failures** (`events.enabled: true`): every `hardBounces`, `softBounces`, `blocked`, `spam`,
-  `deferred`, `invalid` and `error` event becomes one OTLP log record, with the event time as timestamp,
+  `deferred`, `invalid` and `error` event becomes one OTLP log record, with the event time as timestamp
+  (events older than 4 hours, e.g. after an outage, are stamped with the export time because backends such as
+  OpenObserve drop old records; `brevo.event_time` always holds the real time),
   severity `ERROR` (`WARN` for soft bounces and deferrals) and the attributes `brevo.account`, `brevo.event`,
   `brevo.message_id`, `brevo.sender`, `brevo.reason`, `app`, plus optionally `recipient.domain` and
   `email.subject` (`includeSubject` / `includeRecipientDomain` turn those off).
@@ -54,8 +56,9 @@ failures are not exported and a warning is logged).
 
 Events are polled every `events.intervalSeconds` (default 900) in loop mode, one API call per type.
 Brevo allows only 5 calls per minute (2 per second) to its events endpoint on the free plan, so the
-exporter spaces them 13 seconds apart: a poll of all 7 types takes about 80 seconds. With `--once`
-every run polls them, so each run takes that long.
+exporter spaces them 13 seconds apart: a poll of all 7 types takes about 90 seconds per account, which
+adds to the loop period. Keep `intervalSeconds` at 60 or more and the number of accounts small, or the
+quota gauges go stale. With `--once` every run polls them, so each run takes that long.
 
 ## Resource attributes
 

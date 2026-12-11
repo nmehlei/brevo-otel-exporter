@@ -6,6 +6,9 @@ export interface BrevoDeliveryEvent extends BrevoEvent { event: string; email?: 
 
 export type BrevoErrorReason = 'http_4xx' | 'http_429' | 'http_5xx' | 'timeout' | 'network' | 'parse';
 
+/** True when a rate-limit wait was cancelled because the process is shutting down. */
+export const isShutdown = (e: unknown): boolean => (e as { name?: string }).name === 'AbortError';
+
 export class BrevoError extends Error {
   constructor(readonly reason: BrevoErrorReason, message: string) {
     super(message);
